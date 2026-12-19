@@ -1,3 +1,5 @@
+import base64
+import hashlib
 import json
 import os
 import random
@@ -11,6 +13,76 @@ import folder_paths
 from .log import log_node_info
 
 easy_wildcard_dict = {}
+
+# ================= 加密 / 解密（简单 XOR + Base64，无第三方依赖） =================
+ENCRYPTED_MARKER = "EASYUSE_ENC_V1:"
+
+def _xor_bytes(data: bytes, key: bytes) -> bytes:
+    return bytes(b ^ key[i % len(key)] for i, b in enumerate(data))
+
+def _derive_key(password: str) -> bytes:
+    return hashlib.sha256(password.encode("utf-8")).digest()
+
+def encrypt_text(plaintext: str, password: str) -> str:
+    """把明文字符串加密成一行：EASYUSE_ENC_V1:<base64>"""
+    if not password:
+        raise ValueError("password 不能为空")
+    key = _derive_key(password)
+    cipher = _xor_bytes(plaintext.encode("utf-8"), key)
+    return ENCRYPTED_MARKER + base64.b64encode(cipher).decode("ascii")
+
+def decrypt_text(ciphertext: str, password: str) -> str:
+    """解密一行加密文本；若不是加密内容则原样返回。"""
+    text = ciphertext.strip()
+    if not text.startswith(ENCRYPTED_MARKER):
+        return ciphertext
+    if not password:
+        raise ValueError("加密模式已开启，但 password 为空，请在节点上填写密码")
+    b64 = "".join(text[len(ENCRYPTED_MARKER):].split())
+    key = _derive_key(password)
+    try:
+        cipher = base64.b64decode(b64)
+        return _xor_bytes(cipher, key).decode("utf-8")
+    except Exception as e:
+        raise ValueError("解密失败：密码错误或加密文件已损坏") from e
+
+def is_encrypted_lines(lines) -> bool:
+    if not lines:
+        return False
+    first = lines[0]
+    # .enc 二进制加密文件：dict 里存的是 [raw_bytes]
+    if isinstance(first, (bytes, bytearray)):
+        return True
+    return str(first).strip().startswith(ENCRYPTED_MARKER)
+
+def decrypt_lines(lines, password: str):
+    """dict 里存的一组行：若是加密文件则解密后按行返回，否则原样返回。"""
+    if not lines:
+        return list(lines)
+    first = lines[0]
+    # .enc 二进制格式：SHA256 密钥 XOR 解密后即明文（无 Base64，体积不变）
+    if isinstance(first, (bytes, bytearray)):
+        if not password:
+            raise ValueError("加密模式已开启，但 password 为空，请在节点上填写密码")
+        key = _derive_key(password)
+        try:
+            return _xor_bytes(bytes(first), key).decode("utf-8").splitlines()
+        except Exception as e:
+            raise ValueError("解密失败：密码错误或加密文件已损坏") from e
+    # .txt base64 格式
+    if not str(first).strip().startswith(ENCRYPTED_MARKER):
+        return list(lines)
+    joined = "".join(str(x).strip() for x in lines)
+    return decrypt_text(joined, password).splitlines()
+
+def _is_binary_encrypted(raw) -> bool:
+    """该通配符条目是否为 .enc 二进制加密（值为 [bytes]）。"""
+    return bool(raw) and isinstance(raw[0], (bytes, bytearray))
+
+def _binary_guard(keyword, raw, encrypted_mode):
+    """未开开关却遇到 .enc 文件时，给出明确报错而不是乱码。"""
+    if _is_binary_encrypted(raw) and not encrypted_mode:
+        raise ValueError(f"通配符 '{keyword}' 是 .enc 加密文件，请打开 encrypted_mode 开关并填写 password")
 
 def get_wildcard_list():
     return [f"__{x}__" for x in easy_wildcard_dict.keys()]
@@ -45,6 +117,16 @@ def read_wildcard_dict(wildcard_path):
                     with open(file_path, 'r', encoding="ISO-8859-1") as f:
                         lines = f.read().splitlines()
                         easy_wildcard_dict[key] = lines
+            elif file.endswith('.enc'):
+                # 二进制加密通配符文件（体积与明文相同），存原始 bytes，运行时解密
+                file_path = os.path.join(root, file)
+                rel_path = os.path.relpath(file_path, wildcard_path)
+                key = os.path.splitext(rel_path)[0].replace('\\', '/').lower()
+                try:
+                    with open(file_path, 'rb') as f:
+                        easy_wildcard_dict[key] = [f.read()]
+                except OSError:
+                    print(f'wildcard file load error: {file}')
             elif file.endswith('.yaml'):
                 file_path = os.path.join(root, file)
                 with open(file_path, 'r', encoding="utf-8") as f:
@@ -65,10 +147,18 @@ def read_wildcard_dict(wildcard_path):
     return easy_wildcard_dict
 
 
-def process(text, seed=None):
+def process(text, seed=None, encrypted_mode=False, password=""):
 
     if seed is not None:
         random.seed(seed)
+
+    def _get_options(keyword):
+        """取某个通配符的选项列表；加密模式开启时先解密。"""
+        raw = easy_wildcard_dict[keyword]
+        _binary_guard(keyword, raw, encrypted_mode)
+        if encrypted_mode:
+            return decrypt_lines(raw, password)
+        return raw
 
     def replace_options(string):
         replacements_found = False
@@ -168,7 +258,7 @@ def process(text, seed=None):
             keyword = match.lower()
             keyword = wildcard_normalize(keyword)
             if keyword in easy_wildcard_dict:
-                replacement = random.choice(easy_wildcard_dict[keyword])
+                replacement = random.choice(_get_options(keyword))
                 replacements_found = True
                 string = string.replace(f"__{match}__", replacement, 1)
             elif '*' in keyword:
@@ -177,7 +267,7 @@ def process(text, seed=None):
                 found = False
                 for k, v in easy_wildcard_dict.items():
                     if re.match(subpattern, k) is not None:
-                        total_patterns += v
+                        total_patterns += _get_options(k)
                         found = True
 
                 if found:
@@ -276,8 +366,8 @@ def remove_lora_tags(string):
 
     return result
 
-def process_with_loras(wildcard_opt, model, clip, title="Positive", seed=None, can_load_lora=True, pipe_lora_stack=[], easyCache=None):
-    pass1 = process(wildcard_opt, seed)
+def process_with_loras(wildcard_opt, model, clip, title="Positive", seed=None, can_load_lora=True, pipe_lora_stack=[], easyCache=None, encrypted_mode=False, password=""):
+    pass1 = process(wildcard_opt, seed, encrypted_mode=encrypted_mode, password=password)
     loras = extract_lora_values(pass1)
     pass2 = remove_lora_tags(pass1)
 
@@ -308,21 +398,29 @@ def process_with_loras(wildcard_opt, model, clip, title="Positive", seed=None, c
     return model, clip, pass2, pass1, show_wildcard_prompt, pipe_lora_stack
 
 
-def expand_wildcard(keyword: str) -> tuple[str]:
+def expand_wildcard(keyword: str, encrypted_mode=False, password="") -> tuple[str]:
     """传入文件通配符的关键词，从 easy_wildcard_dict 中获取通配符的所有选项。"""
     global easy_wildcard_dict
     if keyword in easy_wildcard_dict:
-        return tuple(easy_wildcard_dict[keyword])
+        raw = easy_wildcard_dict[keyword]
+        _binary_guard(keyword, raw, encrypted_mode)
+        if encrypted_mode:
+            return tuple(decrypt_lines(raw, password))
+        return tuple(raw)
     elif '*' in keyword:
         subpattern = keyword.replace('*', '.*').replace('+', r"\+")
         total_pattern = []
         for k, v in easy_wildcard_dict.items():
             if re.match(subpattern, k) is not None:
-                total_pattern.extend(v)
+                _binary_guard(k, v, encrypted_mode)
+                if encrypted_mode:
+                    total_pattern.extend(decrypt_lines(v, password))
+                else:
+                    total_pattern.extend(v)
         if total_pattern:
             return tuple(total_pattern)
     elif '/' not in keyword:
-        return expand_wildcard(f"*/{keyword}")
+        return expand_wildcard(f"*/{keyword}", encrypted_mode=encrypted_mode, password=password)
 
 def expand_options(options: str) -> tuple[str]:
     """传入去掉 {} 的选项。
@@ -375,7 +473,9 @@ class WildcardProcessor:
     # 各替换项列表的项数，按照在模板中出现的顺序排列，提前计算，方便后续使用
     placeholder_choices: dict[str, int]  # placeholder_id => len(replacer)
 
-    def __init__(self, text: str):
+    def __init__(self, text: str, encrypted_mode=False, password=""):
+        self.encrypted_mode = encrypted_mode
+        self.password = password
         self.__make_template(text)
         self.__total = None
 
@@ -427,7 +527,7 @@ class WildcardProcessor:
             elif m.startswith("__"):
                 keyword = m[2:-2].lower()
                 keyword = wildcard_normalize(keyword)
-                choices = expand_wildcard(keyword)
+                choices = expand_wildcard(keyword, encrypted_mode=self.encrypted_mode, password=self.password)
             else:
                 raise ValueError(f"{m!r} is not a wildcard or option")
 
