@@ -46,6 +46,8 @@ class wildcardsPrompt(io.ComfyNode):
                 io.Combo.Input("Select to add Wildcard", options=["Select the Wildcard to add to the text"] + wildcard_list),
                 io.Int.Input("seed", default=0, min=0, max=MAX_SEED_NUM),
                 io.Boolean.Input("multiline_mode", default=False),
+                io.Boolean.Input("encrypted_mode", default=False, tooltip="开启后加载加密的 .enc / .txt 通配符文件并自动解密；关闭则直接读取普通 .txt"),
+                io.String.Input("password", default="", tooltip="加密文件的密码（encrypted_mode 开启时必填）"),
             ],
             outputs=[
                 io.String.Output(id="output_text", display_name="text", is_output_list=True),
@@ -59,7 +61,7 @@ class wildcardsPrompt(io.ComfyNode):
         )
 
     @classmethod
-    def execute(cls, text, seed, multiline_mode, **kwargs):
+    def execute(cls, text, seed, multiline_mode, encrypted_mode=False, password="", **kwargs):
         prompt = cls.hidden.prompt
 
         # Clean loaded_objects
@@ -72,10 +74,10 @@ class wildcardsPrompt(io.ComfyNode):
             text_lines = text.split("\n")
             for t in text_lines:
                 _text.append(t)
-                populated_text.append(process(t, seed))
+                populated_text.append(process(t, seed, encrypted_mode=encrypted_mode, password=password))
             text = _text
         else:
-            populated_text = [process(text, seed)]
+            populated_text = [process(text, seed, encrypted_mode=encrypted_mode, password=password)]
             text = [text]
         return io.NodeOutput(text, populated_text, ui={"value": [seed]})
 
@@ -94,6 +96,8 @@ class wildcardsPromptMatrix(io.ComfyNode):
                 io.Combo.Input("Select to add Wildcard", options=["Select the Wildcard to add to the text"] + wildcard_list),
                 io.Int.Input("offset", default=0, min=0, max=MAX_SEED_NUM, step=1, control_after_generate=True),
                 io.Int.Input("output_limit", default=1, min=-1, step=1, tooltip="Output All Probilities", optional=True),
+                io.Boolean.Input("encrypted_mode", default=False, tooltip="开启后加载加密的 .enc / .txt 通配符文件并自动解密；关闭则直接读取普通 .txt"),
+                io.String.Input("password", default="", tooltip="加密文件的密码（encrypted_mode 开启时必填）"),
             ],
             outputs=[
                 io.String.Output("populated_text", is_output_list=True),
@@ -108,13 +112,13 @@ class wildcardsPromptMatrix(io.ComfyNode):
         )
 
     @classmethod
-    def execute(cls, text, offset, output_limit=1, **kwargs):
+    def execute(cls, text, offset, output_limit=1, encrypted_mode=False, password="", **kwargs):
         prompt = cls.hidden.prompt
         # Clean loaded_objects
         if prompt:
             easyCache.update_loaded_objects(prompt)
 
-        p = WildcardProcessor(text)
+        p = WildcardProcessor(text, encrypted_mode=encrypted_mode, password=password)
         total = p.total()
         limit = total if output_limit > total or output_limit == -1 else output_limit
         offset = 0 if output_limit == -1 else offset
